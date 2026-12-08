@@ -488,7 +488,7 @@ class OrchardBundle(unittest.TestCase):
             "kind": "orchard.recovery-identity.v1",
             "provider": {
                 "repository": "OrchardLinux/orchard",
-                "qualified_revision": "044a63c6caaa412f81be852394f746c73b0bfbec",
+                "qualified_revision": "0003dd780fabb4e4f03082bf3e9c36714b9f8646",
             },
             "record": "/run/orchard/identity.json",
             "exact_keys": ["profile", "ecid", "boot_id"],
@@ -513,7 +513,7 @@ class OrchardBundle(unittest.TestCase):
             "kind": "orchard.recovery-storage-fence.v1",
             "provider": {
                 "repository": "OrchardLinux/orchard",
-                "qualified_revision": "044a63c6caaa412f81be852394f746c73b0bfbec",
+                "qualified_revision": "0003dd780fabb4e4f03082bf3e9c36714b9f8646",
             },
             "source_path": "runtime/recovery/storage-fence",
             "deployed_path": "/install/storage-fence",
