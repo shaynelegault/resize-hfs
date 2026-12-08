@@ -319,7 +319,7 @@ outside the verified bundle tree.
 
 The manifest requires the external capability
 `orchard.recovery-identity.v1`. Orchard revision
-`044a63c6caaa412f81be852394f746c73b0bfbec` is the qualified provider. Its
+`0003dd780fabb4e4f03082bf3e9c36714b9f8646` is the candidate provider. Its
 recovery runs the identity publisher before binding the USB gadget. The bundle
 consumes the resulting capability. Orchard owns publication.
 
