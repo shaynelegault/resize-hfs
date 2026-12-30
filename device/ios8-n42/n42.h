@@ -6,7 +6,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Built with -DRESIZE_HFS_N41 for the iPhone 5 GSM (iPhone5,1, N41): the same iOS build, flash
+// size, chunks and end of Data, but a System 240 KiB smaller, so Data begins earlier. The numbers
+// are those of one N41's table as Apple's restore left it (read on 2026-12-20). That build can
+// shrink Data but not release its tail: Orchard's install system does that from Linux.
+#ifdef RESIZE_HFS_N41
+#define N42_MODEL "iPhone5,1"
+#else
 #define N42_MODEL "iPhone5,2"
+#endif
 #define N42_BUILD "12H321"
 #define N42_MEDIA_BYTES UINT64_C(16000000000)      // LwVM header media size
 #define N42_CHUNK_BYTES (UINT64_C(16) << 20)       // LwVM allocation chunk
@@ -15,9 +23,15 @@
 #define N42_BLOCK_SHIFT 12u
 #define N42_FIRST_BYTE UINT64_C(24576)             // first virtual byte after the fake GPT
 #define N42_SYSTEM_BEGIN N42_FIRST_BYTE
+#ifdef RESIZE_HFS_N41
+#define N42_SYSTEM_BYTES UINT64_C(2384003072)
+#define N42_DATA_BEGIN UINT64_C(2384027648)
+#define N42_DATA_BYTES UINT64_C(13470466048)       // Data partition and HFSX before any change
+#else
 #define N42_SYSTEM_BYTES UINT64_C(2384248832)
 #define N42_DATA_BEGIN UINT64_C(2384273408)
 #define N42_DATA_BYTES UINT64_C(13470220288)       // Data partition and HFSX before any change
+#endif
 #define N42_DATA_ATTRIBUTES UINT64_C(0x3000000000000)
 #define N42_MIN_TARGET (UINT64_C(1) << 30)
 #define N42_MIN_HEADROOM (UINT64_C(256) << 20)     // free bytes left in Data after the shrink

@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,7 @@ static const char release_journal[] = ".resize-hfs-n42-release-v1";
 static const char before_copy[] = ".resize-hfs-n42-lwvm-before.bin";
 static const char usage[] =
     "resize-hfs-n42 inspect | headers | gpt | status | release-probe | effaceable\n"
-    "               plan --data-size SIZE\n"
+    "               plan --data-size SIZE | retire-shrink --data-size SIZE\n"
     "               shrink --data-size SIZE PLAN_ID | verify-shrink --data-size SIZE PLAN_ID\n"
     "               release-plan --data-size SIZE\n"
     "               release --data-size SIZE PLAN_ID | verify-release --data-size SIZE PLAN_ID\n"
@@ -30,6 +31,7 @@ struct receipt {
     char id[N42_ID_LENGTH + 1];
     char state[48];
     int kernel_errno;
+    int running;             // a worker still holds the journal
 };
 
 static int valid_id(const char *id) {
@@ -81,6 +83,8 @@ static int read_receipt(int dir, const char *name, struct receipt *r) {
         perror("open journal");
         return 0;
     }
+    // The worker locks its journal for as long as it lives.
+    r->running = flock(fd, LOCK_SH | LOCK_NB) && errno == EWOULDBLOCK;
     struct stat st;
     char text[256] = {0};
     ssize_t n = -1;
@@ -122,6 +126,7 @@ static void print_receipt(const char *step, const struct receipt *r) {
 static int create_intent(int dir, const char *name, const char *id) {
     int fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB)) { close(fd); return -1; }
     char intent[N42_ID_LENGTH + 2];
     memcpy(intent, id, N42_ID_LENGTH);
     intent[N42_ID_LENGTH] = '\n';
@@ -160,6 +165,42 @@ static const char *state_name(enum n42_state s) {
         s == N42_RELEASED ? "released" : "invalid";
 }
 
+// An ended try that left Data in its original layout is set aside, at most three times.
+enum { TRIES = 3 };
+static int ended_tries(int dir) {
+    int n = 0;
+    for (; n < TRIES; ++n) {
+        char name[sizeof(shrink_journal) + 4];
+        struct stat st;
+        snprintf(name, sizeof(name), "%s.%d", shrink_journal, n + 1);
+        if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW)) break;
+    }
+    return n;
+}
+
+// Why the recorded shrink can't be set aside; NULL: it ended, and the whole layout is the original
+// one. The kernel changes the size last and in one journaled step (hfs_truncatefs), so a try that
+// failed or was cut off by a restart leaves a whole filesystem of the old size.
+static const char *retire_unavailable(const struct ctx *c, const struct receipt *r) {
+    if (r->running) return "A shrink is still running.";
+    if (!r->id[0]) return "No shrink is recorded.";
+    if (c->state != N42_ORIGINAL) return "Data is not in its original layout.";
+    if (ended_tries(c->dir) >= TRIES) return "Three shrinks ended without a result.";
+    return NULL;
+}
+
+static int cmd_retire(struct ctx *c) {
+    struct receipt r;
+    if (!read_receipt(c->dir, shrink_journal, &r) || !observe(c, 0)) return 0;
+    const char *why = retire_unavailable(c, &r);
+    if (why) { fprintf(stderr, "%s\n", why); return 0; }
+    char name[sizeof(shrink_journal) + 4];
+    snprintf(name, sizeof(name), "%s.%d", shrink_journal, ended_tries(c->dir) + 1);
+    if (renameat(c->dir, shrink_journal, c->dir, name) || fsync(c->dir)) { perror("set the journal aside"); return 0; }
+    puts("{\"retired\":true}");
+    return 1;
+}
+
 static const char *shrink_unavailable(const struct ctx *c, const struct receipt *r) {
     static const char *why;
     if (r->id[0]) return "A shrink is already recorded. Use status and verify-shrink.";
@@ -183,11 +224,13 @@ static int cmd_plan(struct ctx *c) {
            "\"usedBytes\":%llu,\"freeBytes\":%llu,\"providerBytes\":%llu,\"targetBytes\":%llu,"
            "\"kernelPrecheckMarginBlocks\":%lld,\"freeAfterShrinkBytes\":%lld,"
            "\"shrinkPlanID\":\"%s\",\"shrinkAvailable\":%s,\"reason\":\"%s\","
+           "\"shrinkRunning\":%s,\"retryAvailable\":%s,\"endedTries\":%d,\"lastErrno\":%d,"
            "\"releasePlanID\":\"%s\",\"releaseAvailable\":%s,\"journals\":[",
            N42_MODEL, N42_BUILD, state_name(c->state), (unsigned long long)c->s.filesystem_bytes,
            (unsigned long long)used, (unsigned long long)c->s.free_bytes,
            (unsigned long long)c->s.provider_bytes, (unsigned long long)c->target, margin,
            (long long)c->target - (long long)used, c->shrink_id, why ? "false" : "true", why ? why : "",
+           rs.running ? "true" : "false", retire_unavailable(c, &rs) ? "false" : "true", ended_tries(c->dir), rs.kernel_errno,
            c->release_id, (c->state == N42_SHRUNK && !rr.id[0]) ? "true" : "false");
     print_receipt("shrink", &rs);
     putchar(',');
@@ -197,7 +240,7 @@ static int cmd_plan(struct ctx *c) {
 }
 
 static int shrink_once(struct ctx *c, const char *wanted) {
-    struct receipt none = {{0}, "", 0};
+    struct receipt none = {{0}, "", 0, 0};
     if (!observe(c, 0) || strcmp(wanted, c->shrink_id) || shrink_unavailable(c, &none)) return 0;
     int fd = create_intent(c->dir, shrink_journal, wanted);
     if (fd < 0) return errno == EEXIST;
@@ -233,6 +276,7 @@ static int spawn_worker(char *exe, char **env, char *const args[], int close1, i
     return w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+#ifndef RESIZE_HFS_N41
 static int release_once(struct ctx *c, const char *wanted) {
     struct receipt rs;
     if (!observe(c, 0) || c->state != N42_SHRUNK || strcmp(wanted, c->release_id) ||
@@ -291,6 +335,7 @@ static int release_once(struct ctx *c, const char *wanted) {
     if (close(fd)) ok = 0;
     return ok;
 }
+#endif
 
 static int cmd_verify(struct ctx *c, const char *step, const char *wanted) {
     struct receipt r;
@@ -376,6 +421,12 @@ int main(int argc, char **argv, char **env) {
     if (argc == 2 && !strcmp(argv[1], "inspect")) return cmd_inspect() ? 0 : 1;
     struct ctx c = {.mount_fd = -1, .dir = -1};
     const char *action = argc > 1 ? argv[1] : "";
+#ifdef RESIZE_HFS_N41
+    if (!strcmp(action, "release") || !strcmp(action, "_release") || !strcmp(action, "release-probe")) {
+        fputs("This build does not release Data's tail: the install system does.\n", stderr);
+        return 2;
+    }
+#endif
     const char *id = NULL;
     int sized = argc >= 4 && !strcmp(argv[2], "--data-size");
     if (sized && !parse_size(argv[3], &c.target)) { fputs(usage, stderr); return 2; }
@@ -384,7 +435,7 @@ int main(int argc, char **argv, char **env) {
         !strcmp(action, "verify-release") || worker;
     int plain = argc == 2 && (!strcmp(action, "headers") || !strcmp(action, "gpt") || !strcmp(action, "status") ||
         !strcmp(action, "release-probe") || !strcmp(action, "effaceable"));
-    int sized_only = argc == 4 && sized && (!strcmp(action, "plan") || !strcmp(action, "release-plan"));
+    int sized_only = argc == 4 && sized && (!strcmp(action, "plan") || !strcmp(action, "retire-shrink") || !strcmp(action, "release-plan"));
     if (with_id) {
         if (argc != 5 || !sized || !valid_id(argv[4])) { fputs(usage, stderr); return 2; }
         id = argv[4];
@@ -413,10 +464,12 @@ int main(int argc, char **argv, char **env) {
                (long long)e.copies_per_unit, (long long)e.copy_size, (long long)e.capacity,
                (long long)e.generation, (long long)e.group_index, (long long)e.formatted, e.disk0_class,
                ok ? "true" : "false", why ? why : "");
+#ifndef RESIZE_HFS_N41
     } else if (!strcmp(action, "release-probe")) {
         int e = 0;
         ok = n42_probe_writer(&e);
         printf("{\"schemaVersion\":1,\"sharedWriterOpen\":%s,\"openErrno\":%d}\n", ok ? "true" : "false", e);
+#endif
     } else {
         c.dir = n42_open_state_directory();
         struct stat home, mount;
@@ -429,12 +482,16 @@ int main(int argc, char **argv, char **env) {
             if (ok) { putchar('['); print_receipt("shrink", &rs); putchar(','); print_receipt("release", &rr); puts("]"); }
         } else if (!strcmp(action, "plan")) {
             ok = cmd_plan(&c);
+        } else if (!strcmp(action, "retire-shrink")) {
+            ok = cmd_retire(&c);
         } else if (!strcmp(action, "release-plan")) {
             ok = cmd_gpt(&c, 1);
         } else if (!strcmp(action, "_shrink")) {
             ok = shrink_once(&c, id);
         } else if (!strcmp(action, "_release")) {
+#ifndef RESIZE_HFS_N41
             ok = release_once(&c, id);
+#endif
         } else if (!strcmp(action, "verify-shrink")) {
             ok = cmd_verify(&c, "shrink", id);
         } else if (!strcmp(action, "verify-release")) {

@@ -20,6 +20,11 @@ int ffsctl(int, unsigned long, void *, unsigned int);
 // switch sees IOCBASECMD() of it, 0x80006802 (jump-table index 0 at 0x80217702).
 #define HFS_RESIZE _IOW('h', 2, uint64_t)
 _Static_assert(HFS_RESIZE == 0x80086802UL && sizeof(off_t) == 8, "Unexpected iOS 8 HFS ABI");
+// ARMv7 iOS: 64-bit inode numbers only. Any other headers would read the wrong fields.
+_Static_assert(sizeof(struct stat) == 108 && offsetof(struct stat, st_uid) == 16 &&
+               offsetof(struct stat, st_size) == 60, "Unexpected struct stat");
+_Static_assert(sizeof(struct statfs) == 2168 && offsetof(struct statfs, f_blocks) == 8 &&
+               offsetof(struct statfs, f_fsid) == 48 && offsetof(struct statfs, f_mntonname) == 88, "Unexpected struct statfs");
 #define DKIOCGETBLOCKSIZE _IOR('d', 24, uint32_t)
 #define DKIOCGETBLOCKCOUNT _IOR('d', 25, uint64_t)
 
@@ -155,6 +160,7 @@ int n42_read_gpt(unsigned char gpt[N42_GPT_BYTES]) {
     return ok;
 }
 
+#ifndef RESIZE_HFS_N41   // that build has no code that writes the partition table
 // Admission only: a shared-lock writer open of the LwVM media and an immediate
 // close. IOMedia (0x8072dbf4) admits RW|shared against the GUID scheme's
 // RW|shared; a plain RW open is refused while System and Data are mounted.
@@ -199,6 +205,7 @@ int n42_stage_release(const unsigned char rewrite[2 * N42_BLOCK], struct n42_rel
 void n42_close_release(int fd, struct n42_release_io *io) {
     if (fd >= 0 && close(fd)) io->close_errno = errno ? errno : EIO;
 }
+#endif
 
 // --- AppleEffaceableStorage geometry and generation (registry, read-only) -------
 // 12H321 AppleEffaceableStorage (kext 0x80a69000) publishes GroupCount,

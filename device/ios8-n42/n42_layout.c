@@ -187,7 +187,28 @@ enum n42_state n42_check(const struct n42_snapshot *s, uint64_t target, const ch
     return check(s, target, 2, why);
 }
 
+#ifdef RESIZE_HFS_N41
+// The N41's plan only has to tell whether room was made before, by whatever tool and to whatever
+// size, with or without Linux behind Data: nothing is written then. Data's entry, its filesystem
+// and its identity still have to agree.
+static int room_made(const struct n42_snapshot *s) {
+    const unsigned char *h = s->h.primary, *system = h + 0x200, *data = h + 0x280;
+    uint64_t bytes = n42_lwvm_data_bytes(h);
+    return !memcmp(h, s->h.backup, N42_BLOCK) && !memcmp(h, lwvm_magic, 16) &&
+        n42_le(h + 32, 8) == N42_MEDIA_BYTES && n42_le(h + 40, 4) >= 2 && n42_le(h + 40, 4) <= 8 &&
+        n42_le(h + 44, 4) == n42_lwvm_crc(h) &&
+        descriptor(system, hfs_type, "System", N42_SYSTEM_BEGIN, N42_SYSTEM_BYTES, 0) &&
+        bytes < N42_DATA_BYTES &&
+        descriptor(data, hfs_type, "Data", N42_DATA_BEGIN, bytes, N42_DATA_ATTRIBUTES) &&
+        s->filesystem_bytes == bytes && hfs_copy(s->h.hfs, s->h.hfs, bytes) &&
+        hfs_copy(s->h.fs_alternate, s->h.hfs, bytes);
+}
+#endif
+
 enum n42_state n42_check_plan(const struct n42_snapshot *s, uint64_t target, const char **why) {
+#ifdef RESIZE_HFS_N41
+    if (room_made(s)) return N42_RELEASED;
+#endif
     unsigned partitions = n42_le(s->h.primary + 40, 4) == 4 ? 4 : 2;
     return check(s, target, partitions, why);
 }
